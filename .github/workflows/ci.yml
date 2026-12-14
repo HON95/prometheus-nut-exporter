@@ -9,6 +9,9 @@ on:
     types: [published]
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   DOCKER_BUILD_PLATFORMS: >-
@@ -17,93 +20,83 @@ env:
     linux/arm/v6,
     linux/arm/v7,
     linux/arm64/v8,
+  # Docker Hub repo; only used when the DOCKER_USERNAME secret is set
   DOCKER_REPO: hon95/prometheus-nut-exporter
 
 jobs:
   check:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Add dependencies
         run: rustup component add clippy
       - name: Build
-        run: cargo build --verbose
+        run: cargo build --locked --verbose
       - name: Check code
         run: manage/check.sh
+      - name: Audit dependencies
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
       - name: Run integration test
         run: manage/integration_test.sh
 
-  publish-bleeding:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+  publish:
+    if: >-
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master') ||
+      (github.event_name == 'release' && github.event.action == 'published' && startsWith(github.ref, 'refs/tags/v'))
     needs: check
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      HAS_DOCKERHUB: ${{ secrets.DOCKER_USERNAME != '' }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
-      - name: Update version
-        run: echo "version=$(echo 0.0.0-SNAPSHOT+$(TZ=Etc/GMT date "+%Y-%m-%dT%H:%M:%SZ"))" | tee -a $GITHUB_ENV
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v2
-        with:
-          platforms: ${{ env.DOCKER_BUILD_PLATFORMS }}
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2
-      - name: Login to Docker Hub
-        uses: docker/login-action@v2
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-      - name: Build and push to Docker Hub
-        uses: docker/build-push-action@v3
-        with:
-          build-args: |
-            APP_VERSION=${{ env.version }}
-          platforms: ${{ env.DOCKER_BUILD_PLATFORMS }}
-          tags: |
-            ${{ env.DOCKER_REPO }}:latest
-            ${{ env.DOCKER_REPO }}:bleeding
-          push: true
-
-  publish-stable:
-    if: github.event_name == 'release' && github.event.action == 'published' && startsWith(github.ref, 'refs/tags/v')
-    needs: check
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v3
-      - name: Extract version
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Determine version and tags
         run: |
-          # Get version from git tag
-          VERSION="$(echo ${GITHUB_REF#refs/tags/v})"
-          echo "version=$VERSION" | tee -a $GITHUB_ENV
-          # Check if semantic version (3 numbers, ignore pre-release and metadata)
-          echo $VERSION | grep -Po '^\d+\.\d+\.\d+'
-          # Extract other version representations
-          echo "version_major=$(echo $VERSION | grep -Po '^\d+')" | tee -a $GITHUB_ENV
-          echo "version_minor=$(echo $VERSION | grep -Po '^\d+\.\d+')" | tee -a $GITHUB_ENV
-          echo "version_patch=$(echo $VERSION | grep -Po '^\d+\.\d+\.\d+')" | tee -a $GITHUB_ENV
+          GHCR_REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/prometheus-nut-exporter"
+          REPOS="$GHCR_REPO"
+          if [[ "$HAS_DOCKERHUB" == "true" ]]; then REPOS="$REPOS $DOCKER_REPO"; fi
+          if [[ "$GITHUB_EVENT_NAME" == "release" ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            # Check if semantic version (3 numbers, ignore pre-release and metadata)
+            echo "$VERSION" | grep -Po '^\d+\.\d+\.\d+'
+            SUFFIXES="latest stable $(echo $VERSION | grep -Po '^\d+') $(echo $VERSION | grep -Po '^\d+\.\d+') $(echo $VERSION | grep -Po '^\d+\.\d+\.\d+')"
+          else
+            VERSION="0.0.0-SNAPSHOT+$(TZ=Etc/GMT date "+%Y-%m-%dT%H:%M:%SZ")"
+            SUFFIXES="latest bleeding"
+          fi
+          TAGS=""
+          for r in $REPOS; do for s in $SUFFIXES; do TAGS="$TAGS,$r:$s"; done; done
+          echo "version=$VERSION" | tee -a "$GITHUB_ENV"
+          echo "tags=${TAGS#,}" | tee -a "$GITHUB_ENV"
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v2
+        uses: docker/setup-qemu-action@v4
         with:
           platforms: ${{ env.DOCKER_BUILD_PLATFORMS }}
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2
+        uses: docker/setup-buildx-action@v4
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Login to Docker Hub
-        uses: docker/login-action@v2
+        if: env.HAS_DOCKERHUB == 'true'
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
-      - name: Build and push to Docker Hub
-        uses: docker/build-push-action@v3
+      - name: Build and push
+        uses: docker/build-push-action@v7
         with:
           build-args: |
             APP_VERSION=${{ env.version }}
           platforms: ${{ env.DOCKER_BUILD_PLATFORMS }}
-          tags: |
-            ${{ env.DOCKER_REPO }}:latest
-            ${{ env.DOCKER_REPO }}:${{ env.version_major }}
-            ${{ env.DOCKER_REPO }}:${{ env.version_minor }}
-            ${{ env.DOCKER_REPO }}:${{ env.version_patch }}
-            ${{ env.DOCKER_REPO }}:stable
+          tags: ${{ env.tags }}
           push: true

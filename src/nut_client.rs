@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use lazy_static::lazy_static;
 use regex::Regex;
@@ -17,7 +18,18 @@ enum NutQueryListState {
     Error,
 }
 
+/// Upper bound for one complete NUT query. A server that accepts the connection
+/// but never answers would otherwise block the scrape forever.
+const NUT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn scrape_nut(target: &str) -> ErrorResult<(UpsVarMap, NutVersion)> {
+    match tokio::time::timeout(NUT_TIMEOUT, scrape_nut_inner(target)).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("Timed out after {}s communicating with target", NUT_TIMEOUT.as_secs()).into()),
+    }
+}
+
+async fn scrape_nut_inner(target: &str) -> ErrorResult<(UpsVarMap, NutVersion)> {
     log::trace!("Connecting to NUT server: {}", target);
     let raw_stream = match TcpStream::connect(target).await {
         Ok(val) => val,
