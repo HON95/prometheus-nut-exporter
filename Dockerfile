@@ -1,8 +1,8 @@
 ARG APP_VERSION=0.0.0-SNAPSHOT
 ARG APP_GID=5000
 ARG APP_UID=5000
-ARG ALPINE_VERSION=3.16
-ARG RUST_VERSION=1.62.0
+ARG ALPINE_VERSION=3.25
+ARG RUST_VERSION=1.100.1
 
 
 ## Builder stage
@@ -45,14 +45,18 @@ esac \
 FROM alpine:$ALPINE_VERSION AS runtime
 WORKDIR /app
 
+# Pick up security fixes released after the base image was built
+RUN apk upgrade --no-cache
+
 # Add non-root user
 ARG APP_GID
 ARG APP_UID
 RUN addgroup -S -g $APP_GID app && adduser -S -G app -u $APP_UID app
 
 # Add executable
+# Owned by root: the app user must not be able to replace its own binary
 COPY --from=builder /app/prometheus-nut-exporter ./
-RUN chown app:app prometheus-nut-exporter
 
+EXPOSE 9995
 USER app
 ENTRYPOINT ["./prometheus-nut-exporter"]
