@@ -1,13 +1,19 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt::Write as _;
-use std::net::{SocketAddr};
+use std::net::SocketAddr;
+use std::time::Duration;
 
-use hyper::{Body, Method, Request, Response, Server, StatusCode};
-use hyper::service::{make_service_fn, service_fn};
-use hyper::server::conn::AddrStream;
+use http_body_util::Full;
+use hyper::body::{Bytes, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
 use lazy_static::lazy_static;
 use regex::Regex;
+use tokio::net::TcpListener;
 use tokio::sync::broadcast::Receiver;
 use url::form_urlencoded;
 
@@ -21,41 +27,63 @@ const CONTENT_TYPE_TEXT: &str = "text/plain; charset=UTF-8";
 const CONTENT_TYPE_OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=UTF-8";
 const CONTENT_TYPE_OPENMETRICS_BASE: &str = "application/openmetrics-text";
 
+type Body = Full<Bytes>;
+
+/// Time a client gets to send the request headers (slowloris protection).
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time open connections get to finish on shutdown.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub async fn run_server(config: Config, mut shutdown_channel: Receiver<bool>) {
     // Bind to endpoint
     let endpoint = SocketAddr::new(config.http_address, config.http_port);
     log::info!("Binding to endpoint: http://{}", endpoint);
-    let server_builder = match Server::try_bind(&endpoint) {
-        Ok(builder) => builder,
+    let listener = match TcpListener::bind(&endpoint).await {
+        Ok(listener) => listener,
         Err(err) => {
             log::error!("Server failed to bind to endpoint: {}", err);
             return;
         },
     };
 
-    // Setup server
-    let shutdown_future = async {
-        shutdown_channel.recv().await.unwrap();
-    };
-    let config1 = config.clone();
-    let service_maker = make_service_fn(move |conn:  &AddrStream| {
-        let config2 = config1.clone();
-        let remote_addr = conn.remote_addr();
-        async move {
-            Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
-                entrypoint(config2.clone(), request, remote_addr)
-            }))
+    let graceful = GracefulShutdown::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, remote_addr) = match accepted {
+                    Ok(x) => x,
+                    Err(err) => {
+                        log::error!("Failed to accept connection: {}", err);
+                        continue;
+                    },
+                };
+                let config2 = config.clone();
+                let service = service_fn(move |request: Request<Incoming>| {
+                    entrypoint(config2.clone(), request, remote_addr)
+                });
+                let connection = http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HEADER_READ_TIMEOUT)
+                    .serve_connection(TokioIo::new(stream), service);
+                let connection = graceful.watch(connection);
+                tokio::spawn(async move {
+                    if let Err(err) = connection.await {
+                        log::debug!("Connection error from {}: {}", remote_addr, err);
+                    }
+                });
+            },
+            _ = shutdown_channel.recv() => break,
         }
-    });
-    let server_task = server_builder.serve(service_maker).with_graceful_shutdown(shutdown_future);
+    }
 
-    // Run server
-    if let Err(err) = server_task.await {
-        log::error!("Server error: {}", err);
+    // Let open requests finish
+    tokio::select! {
+        _ = graceful.shutdown() => {},
+        _ = tokio::time::sleep(SHUTDOWN_TIMEOUT) => log::warn!("Timed out waiting for connections to close"),
     }
 }
 
-async fn entrypoint(config: Config, request: Request<Body>, remote_addr: SocketAddr) -> Result<Response<Body>, Infallible> {
+async fn entrypoint(config: Config, request: Request<Incoming>, remote_addr: SocketAddr) -> Result<Response<Body>, Infallible> {
     log::trace!("HTTP request from: {}", remote_addr);
     log::trace!("HTTP request URL: {}", request.uri().path());
 
@@ -80,7 +108,7 @@ async fn entrypoint(config: Config, request: Request<Body>, remote_addr: SocketA
     }
 
     // Log request to console
-    log::debug!("Request: {} {} {} {}", remote_addr, request.method(), request.uri().path(), response.status().to_string());
+    log::debug!("Request: {} {} {} {}", remote_addr, request.method(), request.uri().path(), response.status());
 
     Ok(response)
 }
@@ -102,7 +130,7 @@ fn endpoint_method_not_allowed() -> Response<Body> {
     Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).body(Body::from("Method not allowed\n")).unwrap()
 }
 
-async fn endpoint_metrics(config: &Config, request: &Request<Body>) -> Response<Body> {
+async fn endpoint_metrics(config: &Config, request: &Request<Incoming>) -> Response<Body> {
     // Check for and parse target
     let usage_message = format!("Usage: {}?target=<target>", config.http_path);
     let target = match parse_target(request) {
@@ -132,7 +160,7 @@ async fn endpoint_metrics(config: &Config, request: &Request<Body>) -> Response<
     Response::builder().status(StatusCode::OK).header("Content-Type", content_type).body(Body::from(content)).unwrap()
 }
 
-fn parse_target(request: &Request<Body>) -> ErrorResult<String> {
+fn parse_target(request: &Request<Incoming>) -> ErrorResult<String> {
     lazy_static! {
         // Match domain, IPv4 address or IPv6 addres, with optional port number
         static ref TARGET_PATTERN: Regex = Regex::new(r#"^(?P<host>\[[^\]]+\]|[^:]+)(?::(?P<port>[0-9]+))?$"#).unwrap();
